@@ -12,6 +12,7 @@ Settings (environment variables, all optional):
   FFMPEG / FFPROBE   ffmpeg tools                        (default: found on PATH)
   CODEX_BIN    Codex CLI for the ✨ AI helper            (default: found below)
   VPIPE_ANE    1 = H3 shares work with the Neural Engine (default 1; 0 = GPU only)
+  FASTVIDEO_DIR  FastVideo checkout for FastMetal 5B   (default ~/Documents/Claude/Projects/FastVideo)
 """
 import base64
 import json
@@ -42,7 +43,16 @@ VPIPE_CANDIDATES = [p for p in [
 ] if p]
 H3_TEMPLATE = HERE / "templates" / "minimax-h3-text-to-video-turbo.vpipeline"
 QWEN_TEMPLATE = HERE / "templates" / "qwen-image-2.1-turbo.vpipeline"
-VIDEO_MODELS = ("h3",)
+VIDEO_MODELS = ("h3", "fastmetal")
+
+# FastMetal-QAD 5B (Wan 2.2 TI2V-5B distilled to 3 steps, INT8, Apple MLX) runs from a
+# FastVideo checkout, not through vpipe: text to video only, silent. Measured on an
+# M3 Air 24 GB (2026-11-30): 832x480 5 s 5m13s, --fast 2m38s; 1280x704 runs out of
+# memory at decode, so only the 480p sizes are offered.
+FASTVIDEO = Path(os.environ.get("FASTVIDEO_DIR") or Path.home() / "Documents/Claude/Projects/FastVideo").expanduser()
+FASTMETAL_MODEL = FASTVIDEO / "models" / "FastMetal-5B-QAD"
+FASTMETAL_SCRIPT = FASTVIDEO / "examples" / "inference" / "basic" / "mlx_wan22_generate.py"
+FASTMETAL_PY = FASTVIDEO / ".venv" / "bin" / "python"
 
 
 def _tool(env, name):
@@ -72,6 +82,9 @@ SIZES = {
         "1:1": (704, 704),
         "草稿 16:9": (608, 352), "草稿 9:16": (352, 608),
     },
+    "fastmetal": {
+        "16:9": (832, 480), "9:16": (480, 832), "1:1": (640, 640),
+    },
     "qwen": {
         "1:1": (1024, 1024), "16:9": (1344, 768), "9:16": (768, 1344),
         "4:3": (1184, 896), "1:1 大 (2048)": (2048, 2048),
@@ -82,7 +95,8 @@ SIZES = {
 # it from this Mac's own finished jobs. Rough estimates only.
 H3_REF = (29070 + 320, 18090.0)     # tokens, seconds (8 s 960x544, 6 steps)
 QWEN_REF = (4175, 232.0)            # tokens, seconds (1024^2, 8 steps, warm)
-REFS = {"h3": H3_REF, "qwen": QWEN_REF}
+FASTMETAL_REF = (12090, 313.0)      # tokens, seconds (832x480 5 s, 3 steps, warm prompt)
+REFS = {"h3": H3_REF, "qwen": QWEN_REF, "fastmetal": FASTMETAL_REF}
 
 lock = threading.Lock()
 current = {"proc": None, "job": None, "running": False}
@@ -101,6 +115,19 @@ def h3_frames(seconds):
     want = max(5, round(seconds * 24))
     k = math.ceil((want - 5) / 17)
     return 17 * k + 5
+
+
+def fm_frames(seconds):
+    """Frames FastMetal renders: 4k+1 at 24 fps (Wan's VAE packs 4 frames a latent)."""
+    want = max(5, round(seconds * 24))
+    return 4 * math.ceil((want - 1) / 4) + 1
+
+
+def fm_tokens(w, h, frames, fast=False):
+    lat = (frames - 1) // 4 + 1
+    if fast:   # --fast denoises about half the latent frames, RIFE fills the rest
+        lat = (lat + 1) // 2
+    return lat * (h // 32) * (w // 32)
 
 
 def _step_factor(steps):
@@ -133,7 +160,13 @@ def calibration(model):
     return c, p
 
 
-def estimate(model, w, h, seconds, steps=6):
+def estimate(model, w, h, seconds, steps=6, fast=False):
+    if model == "fastmetal":
+        frames = fm_frames(seconds)
+        tokens = fm_tokens(w, h, frames, fast)
+        c, p = calibration("fastmetal")
+        return {"frames": frames, "real_seconds": round(frames / 24, 2),
+                "tokens": tokens, "eta_s": int(c * tokens ** p)}
     if model == "h3":
         frames = h3_frames(seconds)
         k = (frames - 5) // 17
@@ -506,6 +539,8 @@ def model_avail():
     pika = m / "Pika-Labs"
     return {
         "h3": (m / H3_MODEL).is_dir(),
+        "fastmetal": (FASTMETAL_MODEL / "mlx_dit.safetensors").exists() and FASTMETAL_PY.exists()
+                     and FASTMETAL_SCRIPT.exists(),
         "qwen": (m / "Qwen" / "Qwen-Image-2.1-Turbo").is_dir(),
         # the folder appears as soon as quantizing starts; the DiT config is written last
         "ref2va": (m / REF2VA_MODEL / "diffusion_models" / "config.json").exists(),
@@ -790,11 +825,32 @@ def read_status(job):
                 break
         names = {"denoise": "生成中（去噪）", "vae decode": "解碼畫面"}
         stage = names.get(stage, stage)
+    if job.get("model") == "fastmetal":
+        stage, pct = fm_stage(job, lines if log.exists() else [])
     job = dict(job)
     job.update(stage=stage, percent=pct, log_tail=tail)
     if job["state"] == "running":
         job["elapsed_s"] = int(time.time() - job["started"])
     return job
+
+
+def fm_stage(job, lines):
+    """FastMetal logs only stage lines, so the bar runs on time against the estimate."""
+    text = "\n".join(lines)
+    if "decoded via" in text:
+        stage = "存檔"
+    elif "denoise " in text:
+        stage = "解碼畫面"
+    elif "DiT loaded" in text:
+        stage = "生成中（3 步）"
+    elif "prompt encoded" in text:
+        stage = "載入模型"
+    else:
+        stage = "讀懂文字（第一次用新 prompt 約 1 分鐘）"
+    pct = 0
+    if job.get("state") == "running" and job.get("eta_s"):
+        pct = min(95, int(100 * (time.time() - job["started"]) / max(1, job["eta_s"])))
+    return stage, pct
 
 
 def save_job(job):
@@ -829,12 +885,17 @@ def kick():
 def _run_one(job, pipeline_path):
     try:
         with open(JOBS / job["id"] / "run.log", "w") as log:
-            cmd = [vpipe_bin(), "--launch", str(pipeline_path)]
+            cwd, env = WORK, None
+            if job.get("cmd"):
+                cmd, cwd = list(job["cmd"]), FASTVIDEO
+                env = {**os.environ, "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1"}
+            else:
+                cmd = [vpipe_bin(), "--launch", str(pipeline_path)]
             if Path("/usr/bin/caffeinate").exists():   # a long job must not stop when the Mac idles
                 cmd = ["/usr/bin/caffeinate", "-ims"] + cmd
             proc = subprocess.Popen(
                 cmd,
-                cwd=WORK, stdout=log, stderr=subprocess.STDOUT,
+                cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True)
             with lock:
                 current["proc"] = proc
@@ -846,7 +907,8 @@ def _run_one(job, pipeline_path):
             rc = proc.wait()
     except Exception as e:   # vpipe missing, can't write the log, ...
         with lock:
-            job.update(state="failed", error=f"無法啟動 vpipe：{e}", finished=time.time())
+            job.update(state="failed", error=f"無法啟動{' FastMetal' if job.get('cmd') else ' vpipe'}：{e}",
+                       finished=time.time())
             save_job(job)
         return
     with lock:
@@ -860,7 +922,9 @@ def _run_one(job, pipeline_path):
             pass
         else:
             job["state"] = "failed"
-            job["error"] = f"vpipe 結束碼 {rc}"
+            job["error"] = f"{'FastMetal' if job.get('cmd') else 'vpipe'} 結束碼 {rc}"
+            if job.get("cmd") and "Insufficient Memory" in (JOBS / job["id"] / "run.log").read_text(errors="replace"):
+                job["error"] = "記憶體不夠（關掉一些 app，或改小尺寸／短一點）"
         save_job(job)
 
 
@@ -1041,8 +1105,37 @@ def start_job(body):
     return job
 
 
+def _prepare_fastmetal(job_id, body, size_key, w, h, prompt, seconds, seed):
+    """FastMetal 5B: one python command, text only, silent."""
+    if body.get("first") or body.get("last") or body.get("images") or body.get("video"):
+        raise ValueError("FastMetal 在 Mac 上只能用文字生成，不能放首幀或參考圖")
+    if body.get("lora"):
+        raise ValueError("FastMetal 不能用 LoRA")
+    if not model_avail()["fastmetal"]:
+        raise ValueError(f"找不到 FastMetal（要裝在 {FASTVIDEO}）")
+    frames, fast = fm_frames(seconds), bool(body.get("fast"))
+    out = f"jobs/{job_id}/output.mp4"
+    cmd = [str(FASTMETAL_PY), str(FASTMETAL_SCRIPT),
+           "--mlx-checkpoint", str(FASTMETAL_MODEL), "--text-encoder-root", str(FASTMETAL_MODEL),
+           "--vae-root", str(FASTMETAL_MODEL / "vae"),
+           "--width", str(w), "--height", str(h), "--num-frames", str(frames),
+           "--seed", str(seed), "--prompt", prompt, "--output-path", str(WORK / out)]
+    if fast:
+        cmd.append("--fast")
+    pipe_path = JOBS / job_id / "command.json"
+    pipe_path.write_text(json.dumps(cmd, ensure_ascii=False, indent=2))
+    job = {"id": job_id, "model": "fastmetal", "size": size_key, "width": w, "height": h,
+           "seconds": seconds, "seed": seed, "prompt": prompt, "output": out, "state": "queued",
+           "queued_at": time.time(), "draft": False, "refs": [], "first": None, "last": None,
+           "audio": False, "bgm": False, "steps": 3, "fast": fast, "cmd": cmd,
+           **estimate("fastmetal", w, h, seconds, 3, fast)}
+    return job, pipe_path
+
+
 def _prepare_job(job_id, body, model, size_key, w, h, prompt, seconds, seed):
     """Save the uploads and write the pipeline for one job (no lock held)."""
+    if model == "fastmetal":
+        return _prepare_fastmetal(job_id, body, size_key, w, h, prompt, seconds, seed)
     images = body.get("images") or []
     first = last = None
     if model in VIDEO_MODELS and body.get("first"):
@@ -1253,7 +1346,8 @@ def queue_summary():
     with lock:
         return [{"id": j["id"], "model": j["model"], "width": j["width"], "height": j["height"],
                  "real_seconds": j.get("real_seconds"), "steps": j.get("steps"),
-                 "eta_s": j.get("eta_s"), "prompt": j["prompt"][:80], "draft": j.get("draft")}
+                 "eta_s": j.get("eta_s"), "prompt": j["prompt"][:80], "draft": j.get("draft"),
+                 "fast": j.get("fast")}
                 for j, _ in queue]
 
 
@@ -1377,6 +1471,15 @@ ACTING: unless the user's draft asks for big emotion, keep the performance calm 
 - Prefer a medium close-up or closer so the face is large in the frame: a small face loses detail and drifts.
 """
 
+# Added when the target is FastMetal 5B instead of H3.
+FASTMETAL_ASSIST_RULES = """
+TARGET MODEL: this prompt is for FastMetal 5B (a small, silent Wan 2.2 text-to-video model), NOT MiniMax H3.
+- It makes picture only: no sound, no speech. Leave "dialogue" empty. A person may talk, but only as
+  visible mouth movement ("talking calmly to the camera").
+- Keep the prompt short and concrete: 300-700 characters, one paragraph, then at most 2-3 short timeline beats.
+- It ignores long stage directions; put the most important things first (who, framing, place, light, action).
+"""
+
 IMAGE_ASSIST_RULES = """You turn a rough picture idea (often written in Chinese) into a prompt for
 Qwen Image 2.1 Turbo, a photo model that runs on the user's laptop. Reply with JSON only.
 
@@ -1471,6 +1574,8 @@ def assist(body):
                      f"Sound: {'OFF (silent video, no dialogue)' if body.get('audio') is False else 'background music too' if body.get('bgm') else 'ambient sound and dialogue only'}"]
             if body.get("frames") and imgs:
                 lines.insert(1, FRAME_ASSIST_RULES)
+            if body.get("model") == "fastmetal":
+                lines.insert(1, FASTMETAL_ASSIST_RULES)
             lines.insert(1, ACTING_ASSIST_RULES)
             if roles:
                 lines.append("Reference pictures attached, in order: " +
@@ -1745,7 +1850,7 @@ class Handler(BaseHTTPRequestHandler):
                     secs, steps = float(q.get("seconds", 3)), int(q.get("steps", 6))
                 except ValueError:
                     return self._json({"error": "bad"}, 400)
-                return self._json(estimate(m, w, h, secs, steps))
+                return self._json(estimate(m, w, h, secs, steps, q.get("fast") == "1"))
             return self._json({"error": "bad"}, 400)
         if p == "/api/status":
             with lock:

@@ -231,6 +231,7 @@
     <div class="row">
       <div class="seg" id="model">
         <button data-v="h3" class="on">MiniMax H3</button>
+        <button data-v="fastmetal">FastMetal 5B</button>
         <button data-v="qwen">Qwen Image 2.1</button>
       </div>
     </div>
@@ -255,6 +256,10 @@
         <label class="tg sm"><input type="checkbox" id="fastVae"> 快速解碼（約省 5 分鐘）</label>
         <label class="tg sm"><input type="checkbox" id="vdnOn"> VDN 加速（約省 2 分鐘）</label>
       </div>
+      <div class="fields" id="fmRow" hidden>
+        <label class="tg sm"><input type="checkbox" id="fmFast"> 快速模式（約快一倍，畫面稍軟）</label>
+      </div>
+      <div class="hint" id="fmHint" hidden>FastMetal 在 Mac 上只能用文字生成，沒有聲音，也不能放首幀或參考圖。5 秒約 5 分鐘（快速模式約 2.5 分鐘）。</div>
       <div class="fld wide" id="secRow"><span>秒數 <b id="secVal">3</b> 秒</span>
         <input type="range" id="seconds" min="1" max="10" step="1" value="3"></div>
     </div>
@@ -404,10 +409,13 @@
 const $ = s => document.querySelector(s);
 const PROMPTS = {
   h3: "Cinematic shot of a young East Asian woman walking along a quiet Taipei alley at dusk, warm shop lights, light rain on the pavement, the camera tracks slowly beside her. Sound: soft rain, distant scooter, footsteps.",
+  fastmetal: "Medium close-up of a young East Asian woman with long dark hair sitting on a beige sofa in a bright living room, talking calmly to the camera with small natural head movements, soft window light, realistic, sharp face.",
   qwen: "A cozy café corner on a rainy afternoon, a cup of latte with heart latte art on a wooden table, soft window light, film photography look."
 };
 let cfg, model = "h3", size = null;
-const isVid = m => m === "h3";
+const isVid = m => m === "h3" || m === "fastmetal";   // makes a video (has a length)
+const isH3 = m => m === "h3";                           // sound, dialogue, keyframes, references, draft
+const MODEL_NAME = { h3: "H3", fastmetal: "FastMetal", qwen: "Qwen" };
 
 function fmt(s) {
   if (s == null) return "—";
@@ -432,16 +440,18 @@ function renderSizes() {
   box.value = size;
   $("#secRow").hidden = !isVid(model);
   $("#refRow").hidden = model !== "qwen";
-  $("#vidRow").hidden = !isVid(model);
-  $("#audRow").hidden = !isVid(model);
+  $("#vidRow").hidden = !isH3(model);
+  $("#audRow").hidden = !isH3(model);
+  $("#fmRow").hidden = model !== "fastmetal";
+  $("#fmHint").hidden = model !== "fastmetal";
   $("#stepRow").hidden = model !== "h3";
   $("#stepRow2").hidden = model !== "h3";
   syncFast();
   $("#loraRow").hidden = model !== "h3" && model !== "qwen";
   $("#loraHint").hidden = model !== "h3" && model !== "qwen";
   renderLoras();
-  $("#dlgRow").hidden = !isVid(model);
-  $("#draftRow").hidden = !isVid(model);
+  $("#dlgRow").hidden = !isH3(model);
+  $("#draftRow").hidden = !isH3(model);
   $("#tplSheet").hidden = model !== "qwen";
   $("#aiRow").hidden = false;   // H3: prompt + dialogue; Qwen: image prompt
   stepHint();
@@ -507,6 +517,14 @@ $("#lora").onchange = renderLoras;
 function applyAvail() {
   renderLoras();
   const a = cfg.avail || {};
+  document.querySelectorAll("#model button").forEach(b => {
+    const ok = a[b.dataset.v] !== false;
+    b.disabled = !ok; b.title = ok ? "" : "這個模型還沒裝";
+  });
+  if (a[model] === false) {   // the chosen model is gone (e.g. deleted to free disk): pick one that is there
+    const b = [...document.querySelectorAll("#model button")].find(x => !x.disabled);
+    if (b) b.click();
+  }
   const pikaOk = a.pika_fl2va;
   const pb = document.querySelector('#accel option[value="pika"]');
   pb.disabled = !pikaOk; pb.textContent = pikaOk ? "Pika Flex" : "Pika Flex（未下載）";
@@ -525,12 +543,12 @@ function syncAudio() {
   $("#bgmOn").disabled = !on;
   $("#bgmStyle").disabled = !on || !$("#bgmOn").checked;
   $("#bgmStyle").hidden = $("#bgmStyle").disabled;
-  $("#dlgRow").hidden = !isVid(model) || !on;
+  $("#dlgRow").hidden = !isH3(model) || !on;
 }
 $("#audioOn").onchange = syncAudio;
 $("#bgmOn").onchange = syncAudio;
 function audioNote() {
-  if (!isVid(model) || !$("#audioOn").checked) return "";
+  if (!isH3(model) || !$("#audioOn").checked) return "";
   if ($("#bgmOn").checked) {
     const style = $("#bgmStyle").value.trim() || "gentle cinematic";
     return `Background music: ${style} music plays softly under the natural ambient sound.`;
@@ -650,7 +668,7 @@ $("#vmode").onclick = e => {
   renderSlots(); syncFast(); updateEst();
 };
 function h3Extras() {
-  if (!isVid(model)) return {};
+  if (!isH3(model)) return {};
   if (vmode === "frames") return { first: slotImg.first || null, last: slotImg.last || null };
   if (vmode === "refs") {
     const items = [];
@@ -710,7 +728,7 @@ let estSeq = 0;
 async function updateEst() {
   const secs = $("#seconds").value;
   $("#secVal").textContent = secs;
-  const q = new URLSearchParams({ model, size, seconds: secs, steps: effSteps() });
+  const q = new URLSearchParams({ model, size, seconds: secs, steps: effSteps(), fast: model === "fastmetal" && $("#fmFast").checked ? 1 : 0 });
   const mine = ++estSeq;
   const res = await fetch("/api/estimate?" + q);
   if (mine !== estSeq) return;   // a newer request is on its way; don't let this one overwrite it
@@ -731,6 +749,7 @@ $("#model").onclick = e => {
   size = null; renderSizes(); updateEst();
 };
 $("#seconds").oninput = updateEst;
+$("#fmFast").onchange = updateEst;
 
 $("#run").onclick = async () => {
   $("#err").textContent = "";
@@ -740,11 +759,12 @@ $("#run").onclick = async () => {
   if (model === "h3" && vmode === "refs" && x.images.length > REF_TOTAL) { $("#err").textContent = `參考圖最多 ${REF_TOTAL} 張，目前 ${x.images.length} 張`; return; }
   const prompt = [$("#prompt").value.trim(), x.roleNote, dialogueNote(), audioNote()].filter(Boolean).join("\n");
   const body = { model, size, seconds: +$("#seconds").value, prompt,
-                 audio: isVid(model) ? $("#audioOn").checked : true,
+                 audio: isH3(model) ? $("#audioOn").checked : model !== "fastmetal",
+                 fast: model === "fastmetal" && $("#fmFast").checked,
                  lora: (model === "h3" || model === "qwen") ? $("#lora").value || null : null, lora_scale: +$("#loraScale").value || 1,
                  steps: effSteps(), accel, engine, draft: isDraft(),
                  fast_vae: model === "h3" && $("#fastVae").checked, vdn: model === "h3" && $("#vdnOn").checked,
-                 bgm: isVid(model) && $("#audioOn").checked && $("#bgmOn").checked,
+                 bgm: isH3(model) && $("#audioOn").checked && $("#bgmOn").checked,
                  seed: $("#seedSel").value === "random" ? null : ($("#seed").value || null),
                  images: model === "qwen" ? refImages : (x.images || []),
                  first: x.first || null, last: x.last || null,
@@ -771,6 +791,7 @@ function renderQueue(q) {
     const el = document.createElement("div"); el.className = "qi";
     const what = x.upscale_of ? `H3 放大 ${x.width}×${x.height} · ${x.real_seconds} 秒 · 強度 ${x.strength}`
       : x.model === "h3" ? `H3 ${x.width}×${x.height} · ${x.real_seconds} 秒 · ${x.steps} 步${x.draft ? " · 草稿" : ""}`
+      : x.model === "fastmetal" ? `FastMetal ${x.width}×${x.height} · ${x.real_seconds} 秒${x.fast ? " · 快速" : ""}`
       : `Qwen ${x.width}×${x.height}`;
     el.innerHTML = `<span class="qn">${i + 1}</span><b></b><span class="qp"></span><span>約 ${fmt(x.eta_s)}</span><button>取消</button>`;
     el.querySelector("b").textContent = what;
@@ -804,7 +825,7 @@ async function pollOnce() {
   renderQueue(s.queue || []);
   if (j && s.busy) {
     $("#statusCard").hidden = false;
-    $("#stTitle").textContent = `生成中：${j.upscale_of ? "H3 放大" : ({h3: "H3 影片"})[j.model] || "Qwen 圖片"} · ${j.width}×${j.height}` + (isVid(j.model) ? ` · ${j.real_seconds} 秒` : "");
+    $("#stTitle").textContent = `生成中：${j.upscale_of ? "H3 放大" : ({h3: "H3 影片", fastmetal: "FastMetal 影片"})[j.model] || "Qwen 圖片"} · ${j.width}×${j.height}` + (isVid(j.model) ? ` · ${j.real_seconds} 秒` : "");
     $("#stBar").style.width = j.percent + "%";
     $("#stStage").textContent = j.stage;
     $("#stPct").textContent = j.percent + "%";
@@ -837,7 +858,7 @@ $("#draftOn").onchange = () => {
   }
   renderSizes(); updateEst();
 };
-function isDraft() { return isVid(model) && size.startsWith("草稿"); }
+function isDraft() { return isH3(model) && size.startsWith("草稿"); }
 
 $("#tplSheet").onclick = () => {
   $("#prompt").value = "Character reference sheet of one original fictional character, three panels side by side on a plain light grey background: " +
@@ -894,7 +915,7 @@ const CLEAN_TEXT = "The lines are heard as speech only; the picture shows just t
 const CLEAN_NOTE_FN = () => $("#wantSubs").checked ? "" : CLEAN_TEXT;
 
 function dialogueNote() {
-  if (!isVid(model)) return "";
+  if (!isH3(model)) return "";
   const lines = $("#dialogue").value.split("\n").map(x => x.trim()).filter(Boolean);
   if (!lines.length) return "";
   const lang = $("#dlgLang").value;
@@ -948,7 +969,8 @@ $("#aiGo").onclick = async () => {
              x.last && "the LAST FRAME of the video (the clip ends on exactly this picture)"].filter(Boolean);
   }
   const body = { prompt: $("#prompt").value, dialogue: $("#dialogue").value, lang: $("#dlgLang").value,
-                 seconds: +$("#seconds").value, size, bgm: $("#bgmOn").checked, audio: $("#audioOn").checked,
+                 seconds: +$("#seconds").value, size, bgm: isH3(model) && $("#bgmOn").checked,
+                 audio: isH3(model) ? $("#audioOn").checked : false,
                  images, roles, model, frames: vmode === "frames" };
   $("#aiGo").disabled = true; $("#aiNote").hidden = true;
   const t0 = Date.now();
@@ -1136,7 +1158,7 @@ function mentionItems() {
     refSets.person.forEach((d, i) => out.push({ zh: refSets.person.length > 1 ? `人物 ${i + 1}` : "人物", text: refSets.person.length > 1 ? `person ${i + 1}` : "the person", img: d }));
     refSets.scene.forEach(d => out.push({ zh: "場景", text: "the scene", img: d }));
     refSets.object.forEach((d, i) => out.push({ zh: refSets.object.length > 1 ? `物品 ${i + 1}` : "物品", text: refSets.object.length > 1 ? `object ${i + 1}` : "the object", img: d }));
-  } else if (isVid(model) && vmode === "frames") {
+  } else if (isH3(model) && vmode === "frames") {
     if (slotImg.first) out.push({ zh: "首幀", text: "the first frame", img: slotImg.first });
     if (slotImg.last) out.push({ zh: "尾幀", text: "the last frame", img: slotImg.last });
   } else if (model === "qwen") {
@@ -1305,10 +1327,11 @@ async function loadHist() {
       ? ` · ${j.real_seconds} 秒` + (j.draft ? " · 草稿" : "") + (j.steps ? ` · ${j.steps} 步 · ${({turbo: "Turbo", pika: "Pika", none: "不加速"})[j.accel] || (j.turbo === false ? "不加速" : "Turbo")}` : "")
         + (j.engine === "ref2va" ? " · Ref2VA" : "")
         + (j.lora ? ` · LoRA ${escapeHtml(j.lora.replace(/\.safetensors$/, ""))} ×${j.lora_scale}` : "")
-        + (j.audio === false ? " · 無聲" : j.bgm ? " · 有配樂" : "") : "";
+        + (j.audio === false ? " · 無聲" : j.bgm ? " · 有配樂" : "")
+      : j.model === "fastmetal" ? ` · ${j.real_seconds} 秒 · 無聲` + (j.fast ? " · 快速" : "") : "";
     el.innerHTML = `${media}<div class="meta"><p></p>
       <span class="tag ${j.state}">${names[j.state] || j.state}</span>
-      ${({h3: "H3"})[j.model] || "Qwen"} · ${j.width}×${j.height}${len} · ${j.tokens.toLocaleString()} token
+      ${MODEL_NAME[j.model] || "Qwen"} · ${j.width}×${j.height}${len} · ${j.tokens.toLocaleString()} token
       <br>${j.id} · 用時 ${fmt(j.elapsed_s)} · <span class="seedtag">seed ${j.seed}</span></div>`;
     el.querySelector("p").textContent = j.prompt;
     const conds = [...(j.first ? [["首", j.first]] : []), ...(j.last ? [["尾", j.last]] : []),
@@ -1490,7 +1513,7 @@ $("#langSw").onclick = e => { const b = e.target.closest("button"); if (b) { set
   setLang(LANG);
   loadSetup(false);
   cfg = await (await fetch("/api/config")).json();
-  $("#prompt").value = PROMPTS.h3;
+  $("#prompt").value = PROMPTS[model];
   applyAvail(); renderSizes(); renderSlots(); updateEst(); poll(); loadLib(true);
 })();
 </script>
