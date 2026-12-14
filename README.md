@@ -9,6 +9,10 @@ A small local web page for running **MiniMax H3** (video with sound) and **Qwen 
 > The interface comes in **English and Traditional Chinese**; switch with the 中文 / EN button in the top-right corner.
 > 介面有繁體中文和英文，右上角切換。
 
+If it saves you time, you can [buy me a coffee ☕](https://buymeacoffee.com/lonnypang). 覺得好用的話，可以請我喝杯咖啡。
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-%E2%98%95-FFDD00?style=flat&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/lonnypang)
+
 ## 功能 Features
 
 - **⚙ Setup check / 設定檢查**: on first launch the page checks this Mac for vpipe, ffmpeg, Qwen Image, MiniMax H3, the Turbo LoRA, the preview decoders and the Codex CLI, and shows how to get whatever is missing:
